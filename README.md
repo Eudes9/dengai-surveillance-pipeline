@@ -123,5 +123,4 @@ disponible sur Kaggle) dans `data/raw/`.
 
 ## Auteur
 
-[Ton prénom / nom] — projet réalisé dans le cadre d'une candidature en
-apprentissage Data Engineer/Scientist.
+Jean-eude Gbada

@@ -1,0 +1,150 @@
+---
+title: "Surveillance de la dengue — San Juan & Iquitos"
+subtitle: "Rapport automatisé — pipeline portfolio"
+date: today
+format:
+  html:
+    toc: true
+    code-fold: true
+jupyter: python3
+---
+
+## Contexte
+
+Ce projet reproduit, à échelle réduite, la logique d'un système de
+surveillance épidémiologique tel que ceux utilisés par les agences de
+santé publique (par exemple le dispositif SurSaUD de Santé publique
+France) : une chaîne de traitement qui part de données brutes et aboutit
+à des indicateurs exploitables et des alertes automatisées.
+
+**Les données** proviennent du jeu DengAI (initialement une compétition
+DrivenData), qui suit l'évolution hebdomadaire des cas de dengue dans deux
+villes aux dynamiques épidémiques différentes : San Juan (Porto Rico, 18
+ans de données) et Iquitos (Pérou, 10 ans de données), ainsi que des
+variables climatiques associées (température, précipitations, humidité,
+végétation). La dengue est transmise par les moustiques du genre Aedes,
+dont la reproduction dépend fortement des conditions climatiques — ce qui
+justifie l'utilisation de ces variables pour anticiper les pics de cas,
+avec un décalage temporel (le climat d'une semaine donnée influence les
+cas observés plusieurs semaines plus tard).
+
+**La chaîne de traitement mise en place** suit cinq étapes : (1)
+ingestion des données brutes dans une base PostgreSQL structurée en
+tables distinctes (sites, observations climatiques, observations de
+cas), (2) nettoyage et imputation des valeurs manquantes par
+interpolation, (3) construction de variables climatiques décalées dans
+le temps et sélection rigoureuse d'un modèle prédictif par validation
+croisée temporelle (comparaison de trois familles de modèles), (4)
+détection automatique de signaux anormaux selon deux méthodes
+complémentaires (seuil historique et seuil basé sur le modèle), et (5)
+restitution des résultats dans ce rapport automatisé.
+
+L'objectif n'est pas seulement la performance brute d'un modèle, mais de
+démontrer une maîtrise de bout en bout du cycle de vie de la donnée — de
+l'ingestion jusqu'à la décision opérationnelle (déclencher ou non une
+alerte) — avec une attention particulière portée à la traçabilité et à
+la robustesse méthodologique de chaque étape.
+
+```{python}
+import pandas as pd
+from sqlalchemy import create_engine
+
+engine = create_engine("postgresql://dengai:dengai@localhost:5432/dengai_surveillance")
+```
+
+## Sélection du modèle
+
+La comparaison de trois modèles (binomiale négative, Random Forest, XGBoost)
+par validation croisée temporelle a abouti au choix suivant :
+
+```{python}
+eval_results = pd.read_csv("../data/processed/model_evaluation_results.csv")
+eval_results
+```
+
+Le modèle binomiale négative est retenu sur les deux sites, avec un
+paramètre de dispersion (alpha) très différent entre les deux villes —
+preuve qu'un ajustement par site était nécessaire plutôt qu'un modèle
+unique appliqué uniformément aux deux.
+
+## Comparaison de deux méthodes de détection de signal
+
+Deux approches ont été comparées :
+
+- **Méthode historique** : seuil = moyenne + 2 écarts-types des cas
+  observés pour la même semaine calendaire, sur les années précédentes.
+- **Méthode basée sur le modèle** : seuil = valeur attendue par le modèle
+  binomiale négative (entraîné uniquement sur les données passées, sans
+  fuite d'information) + 2 écarts-types selon la variance du modèle.
+  Approche inspirée de l'algorithme de Farrington, utilisé dans des
+  systèmes de surveillance syndromique réels.
+
+```{python}
+historical = pd.read_sql("SELECT * FROM detected_signals", engine)
+model_based = pd.read_sql("SELECT * FROM detected_signals_model", engine)
+```
+
+```{python}
+import matplotlib.pyplot as plt
+
+fig, axes = plt.subplots(2, 1, figsize=(11, 9))
+
+for ax, site in zip(axes, ["sj", "iq"]):
+    hist_sub = historical[historical["site_code"] == site]
+    model_sub = model_based[model_based["site_code"] == site]
+
+    hist_small = hist_sub[["year", "week_of_year", "threshold"]].rename(
+        columns={"threshold": "threshold_hist"}
+    )
+    model_small = model_sub[["year", "week_of_year", "observed_cases", "threshold"]].rename(
+        columns={"threshold": "threshold_model"}
+    )
+    merged = (
+        model_small.merge(hist_small, on=["year", "week_of_year"])
+        .sort_values(["year", "week_of_year"])
+        .reset_index(drop=True)
+    )
+
+    ax.plot(merged["observed_cases"], color="black", linewidth=1, label="Cas observés")
+    ax.plot(merged["threshold_hist"], linestyle="--", color="orange", label="Seuil historique")
+    ax.plot(merged["threshold_model"], linestyle="--", color="red", label="Seuil modèle")
+    ax.set_title(f"Site : {site}")
+    ax.set_xlabel("Semaine (index chronologique)")
+    ax.legend()
+
+plt.tight_layout()
+plt.show()
+```
+
+## Synthèse des alertes par méthode
+
+```{python}
+def compare_site(site):
+    hist_sub = historical[historical["site_code"] == site][["year", "week_of_year", "is_alert"]]
+    model_sub = model_based[model_based["site_code"] == site][["year", "week_of_year", "is_alert"]]
+    merged = model_sub.merge(
+        hist_sub, on=["year", "week_of_year"], suffixes=("_model", "_hist")
+    )
+    return pd.Series({
+        "site": site,
+        "alertes_communes": (merged["is_alert_model"] & merged["is_alert_hist"]).sum(),
+        "modele_seul": (merged["is_alert_model"] & ~merged["is_alert_hist"]).sum(),
+        "historique_seul": (~merged["is_alert_model"] & merged["is_alert_hist"]).sum(),
+    })
+
+summary_table = pd.DataFrame([compare_site(s) for s in ["sj", "iq"]])
+summary_table
+```
+
+## Limites et discussion
+
+- Le seuil basé sur le modèle est sensible à la taille de l'échantillon
+  d'entraînement disponible par repli de validation croisée : sur le site
+  avec le moins d'historique (Iquitos), réduire le nombre de replis de 5 à
+  3 a divisé par plus de deux le nombre d'alertes détectées uniquement par
+  cette méthode, révélant une instabilité de convergence sur les petits
+  échantillons plutôt qu'un signal réel.
+- L'estimation du paramètre alpha pourrait être affinée davantage.
+- Une prochaine étape naturelle serait d'intégrer ce pipeline dans un DAG
+  Airflow planifié, pour une mise à jour automatique des indicateurs à
+  chaque nouvelle semaine de données.

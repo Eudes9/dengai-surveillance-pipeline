@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: dengai_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: dengai
+      POSTGRES_PASSWORD: dengai
+      POSTGRES_DB: dengai_surveillance
+    ports:
+      - "5432:5432"
+    volumes:
+      - dengai_pgdata:/var/lib/postgresql/data
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/schema.sql
+
+volumes:
+  dengai_pgdata:

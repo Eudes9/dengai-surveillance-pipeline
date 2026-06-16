@@ -1,0 +1,11 @@
+venv/
+__pycache__/
+*.pyc
+.env
+data/raw/*.csv
+data/processed/*.csv
+*.duckdb
+.ipynb_checkpoints/
+airflow.db
+logs/
+.DS_Store
